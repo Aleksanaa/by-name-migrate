@@ -1,23 +1,17 @@
 from tree_sitter import Language, Parser
 from pathlib import Path
-import mmap, collections, os, re, shutil, random, string
-import nix
+import collections, json, random, re, shutil, string, subprocess, tree_sitter_nix
 
-NIX_LANGUAGE = Language(
-    os.environ["NIX_TREE_SITTER"],
-    "nix",
-)
+# Because tree_sitter_nix.language() returns an int,
+# Language(tree_sitter_nix.language()) is deprecated.
+# But there's no way around this for now, at least until
+# https://github.com/nix-community/tree-sitter-nix/issues/153 is done.
+# (Then tree_sitter_nix.language() will return an object, which is not deprecated.)
+parser = Parser(Language(tree_sitter_nix.language()))
 
-parser = Parser()
-parser.set_language(NIX_LANGUAGE)
-
-# These are packages that are failing (or may fail) but haven't known why
-# There's a `res.foo`, what is `res`?
+# These are packages that are failing
 dislike_packages = {
-    "jing-trang",
-    "pcre",
-    "espeak-ng",
-    "faust2",
+    # Add names here.
 }
 
 nix_ref = {}
@@ -104,23 +98,28 @@ def has_update_script_path(node):
 def can_migrate(name, path):
     if path.is_dir():
         if not (path / "default.nix").is_file():
+            print(f"not migrating {name}: {path}/default.nix does not exist")
             return False
         # function??
         if len(name) < 2 or by_name_restrict.match(name) == None:
+            print(f"not migrating {name}: len(name) < 2 or by_name_restrict.match(name) == None")
             return False
         # is this possible (since we have all_packages.nix)?
         if path not in nix_ref_rev:
+            print(f"not migrating {name}: {path} not in nix_ref_rev")
             return False
         # path itself referenced by other files outside of path
         # except all-packages.nix
         for rev in nix_ref_rev[path]:
             if rev != all_packages_path and path not in rev.parents:
+                print(f"not migrating {name}: {path} is referenced by {rev}")
                 return False
         for subpath in path.rglob("*"):
             # Not referenced outside of path
             if subpath in nix_ref_rev:
                 for rev in nix_ref_rev[subpath]:
                     if path not in rev.parents:
+                        print(f"not migrating {name}: {subpath} is referenced by {rev}")
                         return False
             if not subpath.is_file():
                 continue
@@ -128,25 +127,50 @@ def can_migrate(name, path):
                 # Not containing paths that nixpkgs-vet doesn't like
                 # like /foo/bar or <nixpkgs/...> or something inexistent
                 if subpath in with_invalid_path:
+                    print(f"not migrating {name}: {subpath} contains invalid path")
                     return False
                 if subpath in nix_ref:
                     for ref in nix_ref[subpath]:
-                    # No reference to files outside of path
-                    # we also don't want any file to reference back to default.nix
-                    # including itself, since it will be changed to package.nix later
+                        # No reference to files outside of path
+                        # we also don't want any file to reference back to default.nix
+                        # including itself, since it will be changed to package.nix later
                         if path not in ref.parents or ref == path / "default.nix":
+                            print(f"not migrating {name}: {path} is referenced by {ref}")
                             return False
                 node = parser.parse(subpath.read_bytes()).root_node
                 # No custom update script, thanks
                 if has_update_script_path(node):
+                    print(f"not migrating {name}: contains update script")
                     return False
             else:
                 # may be referencing default.nix in another form, skip anyway
-                if "default.nix" in subpath.read_text():
+                if b"default.nix" in subpath.read_bytes():
+                    print(f"not migrating {name}: may reference default.nix")
                     return False
         return True
-    # TODO: support migrating files
+    elif path.is_file():
+        if len(name) < 2 or by_name_restrict.match(name) == None:
+            print(f"not migrating {name}: len(name) < 2 or by_name_restrict.match(name) == None")
+            return False
+        if path not in nix_ref_rev:
+            print(f"not migrating {name}: {path} not in nix_ref_rev")
+            return False
+        for rev in nix_ref_rev[path]:
+            if rev != all_packages_path:
+                print(f"not migrating {name}: {path} is referenced by {rev}")
+                return False
+        if path in with_invalid_path:
+            print(f"not migrating {name}: {path} contains invalid path")
+            return False
+        if nix_ref.get(path):
+            print(f"not migrating {name}: {path} references other paths")
+            return False
+        if has_update_script_path(parser.parse(path.read_bytes()).root_node):
+            print(f"not migrating {name}: contains update script")
+            return False
+        return True
     else:
+        print(f"not migrating {name}: {path} is not a directory or a file")
         return False
 
 
@@ -154,16 +178,19 @@ def try_eval_by_name(packages_list):
     new_packages_list = []
     for pkg in packages_list:
         name, path, line = pkg
-        # TODO: support migrating files
         # separate files copied there
         dest = (
             temp_path
             / "".join(random.choices(string.ascii_lowercase, k=10))
             / get_by_name(name)
         )
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(path, dest)
-        (dest / "default.nix").replace(dest / "package.nix")
+        if path.is_file():
+            dest.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, dest / "package.nix")
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(path, dest)
+            (dest / "default.nix").replace(dest / "package.nix")
         new_packages_list.append((name, dest / "package.nix"))
 
     eval_base = f"""
@@ -195,10 +222,24 @@ def try_eval_by_name(packages_list):
             """
         eval_string += "]"
         try:
-            eval_same += nix.eval(f"{eval_base} {eval_string}")
-        except nix.NixError as e:
-            print("eval error")
-            print(e)
+            completed_process = subprocess.run(
+                [
+                    "nix",
+                    "eval",
+                    "--json",
+                    "--impure",
+                    "--expr",
+                    f"{eval_base} {eval_string}",
+                ],
+                capture_output=True,
+                check=True,
+                text=True,
+            )
+            eval_same += json.loads(completed_process.stdout)
+        except subprocess.CalledProcessError as e:
+            print("Eval Error:", e)
+            print("Eval Stdout:", e.stdout)
+            print("Eval Stderr:", e.stderr)
             continue  # We can't deal with this easily
 
     shutil.rmtree(temp_path)
@@ -214,13 +255,13 @@ def migrate():
     ap_lines = all_packages_path.open("r").readlines()
     ap_top = parser.parse(all_packages_path.read_bytes()).root_node
     ap_node = (
-        ap_top.children[1]  # `{ lib, `... function, 0 is comment
-        .children[2]  # `res:` function
-        .children[2]  # `pkgs:` function
-        .children[2]  # `super:` function
-        .children[2]  # `with pkgs;`
-        .children[3]  # main attrset
-        .children[-2]  # bindings
+        ap_top        # root
+        .children[1]  # `{ lib, `... function expression, 0 is comment
+        .children[2]  # function body, which is a let expression
+        .children[4]  # let expression body, which is the `pkgs:` function expression
+        .children[2]  # `pkgs:` function body, which is the `with pkgs;` expression
+        .children[3]  # with expression body, which is an attrset expression
+        .children[-2] # bindings
     )
     assert ap_node.type == "binding_set"
     paths = [
@@ -260,17 +301,28 @@ def migrate():
                 != "path_expression"  # ../foo.nix
                 or len(right_expr.children[0].children[1].children)
                 != 1  # no path interpolation
-                or str(right_expr.children[0].children[0].text, encoding="utf8")
-                != "callPackage"
+                or (
+                    (
+                        right_expr.children[0].children[0].text is not None
+                    )  # Appease pylance
+                    and (
+                        str(right_expr.children[0].children[0].text, encoding="utf8")
+                        != "callPackage"
+                    )  # Not using callPackage
+                )
             ):
                 continue
         except IndexError:
             continue
         # path to definition
+        if right_expr.children[0].children[1].text is None:  # Appease pylance
+            continue
         relpath = Path(str(right_expr.children[0].children[1].text, encoding="utf8"))
         path = (all_packages_path / "../" / relpath).resolve()
         # someone is calling a path twice, and we obviously don't like it
         if path in dup_paths:
+            continue
+        if binding.children[0].text is None:  # Appease pylance
             continue
         name = str(binding.children[0].text, encoding="utf8")
         if name in dislike_packages:
@@ -283,11 +335,14 @@ def migrate():
 
     for pkg in move_packages:
         name, path, line = pkg
-        # TODO: support migrating files
         dest = nixpkgs_path / get_by_name(name)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        path.replace(dest)
-        (dest / "default.nix").replace(dest / "package.nix")
+        if path.is_file():
+            dest.mkdir(parents=True, exist_ok=True)
+            path.replace(dest / "package.nix")
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            path.replace(dest)
+            (dest / "default.nix").replace(dest / "package.nix")
 
     remove_lines = [pkg[2] for pkg in move_packages]
 
